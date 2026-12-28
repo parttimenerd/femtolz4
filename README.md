@@ -56,7 +56,7 @@ all use cases — use them unless you have a specific reason to manage raw block
 **Constructors:**
 
 ```java
-new LZ4FrameOutputStream(out)                      // default: 1 MiB blocks, level 1
+new LZ4FrameOutputStream(out)                      // default: 4 MiB blocks, level 1
 new LZ4FrameOutputStream(out, level)               // level 1–9, default block size
 new LZ4FrameOutputStream(out, blockSize, level)    // explicit block size and level
 new LZ4FrameOutputStream(out, LZ4.compress())      // pass a Compressor directly
@@ -81,9 +81,9 @@ Any skippable frames before the LZ4 frame are still consumed. Mirrors lz4-java's
 | 5 | balanced | better |
 | 9 (`LEVEL_MAX`) | slower | best |
 
-**Block sizes:** 64 KiB, 256 KiB, 1 MiB (default), 4 MiB.
-Smaller blocks reduce peak memory use; larger blocks improve ratio on
-compressible data. The default 1 MiB works well for most cases.
+**Block sizes:** 64 KiB, 256 KiB, 1 MiB, 4 MiB.
+The default is 4 MiB. Smaller blocks reduce peak memory use; larger blocks
+can improve ratio on compressible data.
 
 ### Block API
 
@@ -98,7 +98,8 @@ byte[] compressed = LZ4.compressHigh(data);      // best ratio (level 9)
 // Decompress — you must know the original (uncompressed) size
 byte[] original = LZ4.decompress(compressed, originalSize);
 
-// Low-level: compress into an existing buffer
+// Low-level: compress into an existing buffer (the last argument is the chain depth:
+// 1 = fastest, 256 = best ratio; dst must have room for the output, see below)
 int compressedLen = LZ4.compress(src, srcOff, srcLen, dst, dstOff, maxChain);
 
 // Worst-case output size (for pre-allocating dst)
@@ -116,7 +117,9 @@ LZ4.Compressor c = LZ4.compressor(LZ4.LEVEL_DEFAULT); // level 9
 // Use with frame stream
 try (var out = new LZ4FrameOutputStream(sink, c)) { ... }
 
-// Use directly (dst must be at least LZ4.maxCompressedLength(srcLen) bytes)
+// Use directly: maxDestLen is the room in dst starting at dstOff. A dst of
+// LZ4.maxCompressedLength(srcLen) bytes always suffices; a smaller one works if the
+// output happens to fit, otherwise LZ4Exception is thrown and dst is left untouched.
 int n = c.compress(src, srcOff, srcLen, dst, dstOff, dst.length - dstOff);
 ```
 
@@ -127,8 +130,6 @@ int n = c.compress(src, srcOff, srcLen, dst, dstOff, dst.length - dstOff);
 | `LEVEL_FAST` | 1 | Fastest compression (chain=1) |
 | `LEVEL_DEFAULT` | 9 | Default / best ratio (chain=256) |
 | `LEVEL_MAX` | 9 | Same as `LEVEL_DEFAULT` |
-| `LZ4_BEST` | 13 | Whole-block optimal parser |
-| `LZ4_ULTRA` | 14 | Optimal parser with exhaustive search |
 
 **Level → algorithm:**
 
@@ -142,20 +143,20 @@ int n = c.compress(src, srcOff, srcLen, dst, dstOff, dst.length - dstOff);
 | 7 | Hash chain, depth 64 |
 | 8 | Hash chain, depth 128 |
 | 9 | Hash chain, depth 256 |
-| 10–12 | Bounded-DP optimal parser (`lz4opt`) |
-| 13 (`LZ4_BEST`) | Whole-block optimal parser |
-| 14 (`LZ4_ULTRA`) | Whole-block optimal parser, exhaustive search |
 
-Levels 10–12 use the same bounded-DP optimal parser as the reference `lz4` CLI.
-Levels 13–14 run a whole-block DP that considers every position — better ratio,
-higher memory usage (~24 × srcLen bytes), slower compression.
+Values outside levels 1–9 are clamped to that range; optimal-parser levels are not implemented.
 
 Similarly, `LZ4.decompress()` / `LZ4.decompressor()` return a `LZ4.Decompressor`:
 
 ```java
 LZ4.Decompressor d = LZ4.decompressor();
-int written = d.decompress(src, srcOff, dst, dstOff, originalLen);
+int consumed = d.decompress(src, srcOff, dst, dstOff, originalLen);
 ```
+
+Like lz4-java's `LZ4FastDecompressor`, the handle restores exactly `originalLen` bytes, ignores
+any bytes after the block and returns the number of **compressed** bytes it consumed (the
+offset of whatever follows the block). It throws `LZ4Exception` if the block ends before
+`originalLen` bytes were produced.
 
 ### xxHash-32
 
@@ -164,6 +165,67 @@ int hash = XXHash32.hash(data, 0, data.length);   // seed = 0
 ```
 
 Used internally for frame checksums; also available as a standalone utility.
+
+## Behavior and guarantees
+
+### Thread safety
+
+| Object | Shared between threads? |
+| --- | --- |
+| `LZ4.compress(...)`, `LZ4.decompress(...)`, `XXHash32.hash(...)` (static methods) | yes |
+| `LZ4.Decompressor` handles | yes (stateless) |
+| `LZ4.Compressor` from `LZ4.compressor(level)` | yes |
+| `LZ4.Compressor` from `LZ4.compressorJava(level)` / `LZ4Java` instances | yes, and calls run in parallel (no lock) |
+| `LZ4FrameOutputStream`, `LZ4FrameInputStream` | no, like any `InputStream`/`OutputStream` |
+
+A compressor keeps no per-call state. Its hash tables (32 KB to about 770 KB, depending on the level)
+are borrowed from a small shared pool for the duration of one call and returned afterwards: the pool
+holds a bounded number of idle table sets per table family, softly referenced so the garbage collector
+can reclaim them, and nothing is tied to a thread, so short-lived threads leave nothing behind and
+virtual threads are not pinned. A call that finds the pool empty (more concurrent compressions than idle
+tables, or a nested call) allocates a fresh set.
+
+### Exceptions
+
+- `NullPointerException` / `IndexOutOfBoundsException`: null arrays, negative or out-of-range
+  offsets and lengths (checked before any native code runs; `offset + length` overflow is caught).
+- `IllegalArgumentException`: unsupported frame block size, `maxCompressedLength` of a negative
+  or too large length, invalid CLI arguments.
+- `LZ4Exception` (unchecked): malformed or truncated block or frame data, checksum mismatch,
+  a declared content size that differs from the decoded size, a compressed block that ends right
+  after a match, an empty compressed input, a fast decompressor whose source ends before
+  `originalLen` bytes, and a `maxDestLen` that is too small for the output.
+- `IOException`: errors of the underlying stream, and using a stream after `close()`.
+
+### Reading frames
+
+`LZ4FrameInputStream` distinguishes the two kinds of end of input:
+
+- Between frames (right after an end mark): a clean end, `read()` returns -1. It is not final:
+  if the source grows (a file being appended to) the next `read()` looks for a new frame again.
+  A stream holding only skippable frames reads as empty.
+- Inside a frame (missing end mark, cut-off block, partial magic number): `LZ4Exception`.
+
+`close()` may be called repeatedly; reading after it throws `IOException`. Block buffers are
+allocated on the first read and released on `close()`.
+
+### Native or Java
+
+If a native library for the platform is bundled (`linux/amd64`, `darwin/aarch64`) and loads, the
+block compressors (`LZ4.compress(...)`, `LZ4.compressor(level)`; for a few input shapes the
+fastest level deliberately stays in Java), `LZ4.decompress(...)` and `LZ4.decompress()` use it;
+everything else (`LZ4.compressorJava`, `LZ4.decompressJava()`, `LZ4Java`,
+dependent-block frames) always runs in Java, and Java is the fallback if the library cannot be
+loaded. Start the JVM with `-Dnative.skip=true` to force the pure-Java path even if a library is
+packaged. `LZ4.isNativeAvailable()` tells which path is active. Both paths produce valid LZ4 and
+decode the same data.
+
+### Writing frames
+
+`LZ4FrameOutputStream` writes the frame header with the first write, `flush()` writes the buffered
+partial block as a block of its own, `close()` writes the end mark and always closes the underlying
+stream (also when writing the end mark fails). Invalid `write` arguments are rejected before
+anything is written.
 
 ## Compatibility and limits
 
@@ -174,8 +236,8 @@ Used internally for frame checksums; also available as a standalone utility.
 - `LZ4FrameOutputStream` writes block-independent frames only.
 - Header checksum, block checksum, and content checksum are verified when present.
 - Malformed or truncated input throws `LZ4Exception` — it never crashes.
-- Native acceleration is bundled for `linux/amd64`;
-  all other platforms fall back to pure Java automatically.
+- Native acceleration is bundled for `linux/amd64` and `darwin/aarch64`;
+  all other OS/architecture combinations fall back to pure Java automatically.
 
 Frame feature support:
 
@@ -191,8 +253,8 @@ Frame feature support:
 
 - **`LZ4FrameOutputStream` writes block-independent frames only.** Block-dependent
   mode (better ratio on small blocks) is not implemented.
-- **Native acceleration is `linux/amd64` only.** All other platforms fall back to
-  pure Java automatically — no configuration needed.
+- **Native acceleration supports `linux/amd64` and `darwin/aarch64`.** All other
+  OS/architecture combinations fall back to pure Java automatically.
 
 ## Relationship to lz4-java
 
@@ -215,6 +277,15 @@ java -jar femtolz4.jar decompress <input.lz4> <output>
 
 `level` is from `1` (fastest) to `9` (best ratio), default `1`.
 
+Safety guarantees:
+
+- The input and the output must be different files; the same path, a relative path to it, a
+  symlink or a hard link to it are refused (exit status 1) before anything is written.
+- The output is written to a hidden temporary file in the target's directory and moved into place
+  when everything succeeded: a failure (unreadable input, truncated or corrupt `.lz4`, full disk)
+  never destroys an existing output file and never leaves a partial one behind.
+- Errors print `error: ...` to stderr and exit with status 1; success exits with 0.
+
 ## Building
 
 Requirements: JDK 17+, Maven 3.6+.
@@ -223,25 +294,46 @@ Requirements: JDK 17+, Maven 3.6+.
 mvn package
 ```
 
-The JAR lands at `target/femtolz4-0.2.1.jar`.
+The JAR lands at `target/femtolz4-<version>.jar`.
 
 
 ### Native libraries
 
-Pre-built native library for linux/amd64 is bundled in the
-JAR under `native/<platform>/`. To rebuild from source:
+Pre-built native libraries for linux/amd64 and darwin/aarch64 are bundled in the
+JAR under `native/<platform>/`. To rebuild the ones the current host can build:
 
 ```bash
-python3 build_native.py                  # linux-amd64
+python3 build_native.py                  # all targets for this host
 python3 build_native.py linux-amd64
 python3 build_native.py --list           # show available targets
 ```
+
+On macOS the JDK headers are found through `/usr/libexec/java_home` if `JAVA_HOME` is not set.
 
 To skip native builds and force the pure-Java path:
 
 ```bash
 mvn package -Dnative.skip=true
 ```
+
+#### Native access on JDK 24+
+
+JDK 24 and later warn when a library calls the restricted `System.load` method.
+The opt-in depends on how femtolz4 is deployed:
+
+```bash
+# Classpath (unnamed module)
+java --enable-native-access=ALL-UNNAMED ...
+
+# Automatic module named femtolz4
+java --enable-native-access=femtolz4 ...
+```
+
+The flags suppress the warning and retain native acceleration. If native access
+is denied (for example with `--illegal-native-access=deny` on runtimes that
+support it), femtolz4 catches the loading failure and transparently uses its
+pure-Java implementation; compressed data remains compatible, but native-path
+performance is unavailable.
 
 ## Testing
 
