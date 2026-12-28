@@ -18,7 +18,7 @@ _This is a prototype of the SapMachine team._
 <dependency>
   <groupId>me.bechberger</groupId>
   <artifactId>femtolz4</artifactId>
-  <version>0.2.1</version>
+  <version>0.3.0</version>
 </dependency>
 ```
 

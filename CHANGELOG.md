@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
 ### Breaking changes
 Source and binary compatibility: **none broken**. A `javap` comparison of all public and protected members of `LZ4`, `LZ4.Compressor`, `LZ4.Decompressor`, `LZ4Java`, `LZ4FrameInputStream`, `LZ4FrameOutputStream`, `LZ4Exception`, `XXHash32` and `Main` against 0.2.1 shows no added, removed or changed signature, no changed `throws` clause and no new checked exception; the output is identical. There is no `module-info`.
 
