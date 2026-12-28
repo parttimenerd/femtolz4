@@ -119,7 +119,8 @@ public final class LZ4 {
                 }
                 int repeatedSamples = (srcLen >= X86_NATIVE_CHAIN_SAMPLE_MIN)
                     ? LZ4Java.countRepeatedSamples(src, srcOff, srcLen) : 0;
-                boolean useJava = chain == 1 && repeatedSamples >= 2 && repeatedSamples < 6;
+                boolean useJava = !NativePolicy.nativeCompress(chain, srcLen)
+                    || (chain == 1 && repeatedSamples >= 2 && repeatedSamples < 6);
                 if (!useJava) {
                     int n = NativeLZ4.compress(src, srcOff, srcLen, dst, dstOff, maxDestLen, chain);
                     if (n > 0) return n;
@@ -200,7 +201,7 @@ public final class LZ4 {
         }
         int srcLen = src.length - srcOff;
         if (srcLen == 0) throw new LZ4Exception("empty compressed input");
-        if (NativeLZ4.AVAILABLE) {
+        if (NativePolicy.nativeFastDecode(originalLen)) {
             int n = NativeLZ4.decompressFast(src, srcOff, srcLen, dst, dstOff, originalLen);
             if (n >= 0) return n;
         }
@@ -286,7 +287,8 @@ public final class LZ4 {
         if (NativeLZ4.AVAILABLE && maxChain > 0) {
             int repeatedSamples = (srcLen >= X86_NATIVE_CHAIN_SAMPLE_MIN)
                 ? LZ4Java.countRepeatedSamples(src, srcOff, srcLen) : 0;
-            boolean useJava = maxChain == 1 && repeatedSamples >= 2 && repeatedSamples < 6;
+            boolean useJava = !NativePolicy.nativeCompress(maxChain, srcLen)
+                || (maxChain == 1 && repeatedSamples >= 2 && repeatedSamples < 6);
             if (!useJava) {
                 int n = NativeLZ4.compress(src, srcOff, srcLen, dst, dstOff, dst.length - dstOff, maxChain);
                 if (n > 0) return n;
@@ -349,7 +351,7 @@ public final class LZ4 {
         Objects.checkFromIndexSize(srcOff, srcLen, src.length);
         Objects.checkFromIndexSize(dstOff, dstLen, dst.length);
         if (srcLen == 0) throw new LZ4Exception("empty compressed input");
-        if (NativeLZ4.AVAILABLE) {
+        if (NativePolicy.nativeSafeDecode(srcLen)) {
             int n = NativeLZ4.decompress(src, srcOff, srcLen, dst, dstOff, dstLen);
             if (n >= 0) return n;
         }

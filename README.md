@@ -211,14 +211,62 @@ allocated on the first read and released on `close()`.
 
 ### Native or Java
 
-If a native library for the platform is bundled (`linux/amd64`, `darwin/aarch64`) and loads, the
-block compressors (`LZ4.compress(...)`, `LZ4.compressor(level)`; for a few input shapes the
-fastest level deliberately stays in Java), `LZ4.decompress(...)` and `LZ4.decompress()` use it;
-everything else (`LZ4.compressorJava`, `LZ4.decompressJava()`, `LZ4Java`,
-dependent-block frames) always runs in Java, and Java is the fallback if the library cannot be
-loaded. Start the JVM with `-Dnative.skip=true` to force the pure-Java path even if a library is
-packaged. `LZ4.isNativeAvailable()` tells which path is active. Both paths produce valid LZ4 and
-decode the same data.
+If a native library for the platform is bundled (`linux/amd64`, `darwin/aarch64`) and loads, femtolz4
+uses it **where it was measured to be clearly faster**, and the Java implementation otherwise: a JNI
+call costs 40-140 ns, and the native decoder is not faster than the Java one on every CPU. Both
+produce valid LZ4 and decode the same data; only speed differs. The rule (sizes in bytes):
+
+| Operation | Linux x86-64 | macOS aarch64 |
+| --- | --- | --- |
+| fast decompressor (`LZ4.decompress()`) | native from 1024 decoded bytes | always Java |
+| block decoder (`LZ4.decompress(...)`, frame reader) | native from 512 compressed bytes | always Java |
+| compression level 1-2 | native from 1024 input bytes | native from 4096 |
+| compression level 3-7 | native from 1024 | native at every size |
+| compression level 8-9 | native from 1024 up to 16 384 (beyond, Java is as fast and does not hold up the garbage collector during a long call) | native at every size |
+
+Override with system properties (`-1` = never native, `0` = always native):
+`femtolz4.native.decodeMinBytes`, `femtolz4.native.safeDecodeMinBytes`, `femtolz4.native.compressMinBytes`
+(level 1-2), `femtolz4.native.compressChainMinBytes` (level 3-9) and `femtolz4.native.deepChainMaxBytes`.
+`LZ4.compressorJava`, `LZ4.decompressJava()` and `LZ4Java` always run in Java, dependent-block frames
+decode in Java, and Java is the fallback if the library cannot be loaded. `-Dnative.skip=true` forces the
+pure-Java path even if a library is packaged; `LZ4.isNativeAvailable()` tells whether one is loaded.
+
+Measured speed of the native path relative to Java (x; above 1 native is faster; single thread, input
+sizes 16 B to 4 MiB with text-like, mixed, random and all-zero data were measured; JDK 21 and 25 agree,
+8 threads agree with 1 thread; the rows show text-like and random data). The shape: native wins for
+compressible data from about 1 KiB, loses below about 500 B everywhere, and for random data the decoder
+only wins from 64 KiB (random data is rarely stored as compressed blocks, the frame writer keeps it raw).
+
+Linux x86-64, AMD Threadripper PRO 3995WX, JDK 25 (JDK 21 within 5 percent), one thread
+
+| operation | data | 100 B | 1 KiB | 64 KiB | 1 MiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| fastdec | text | 0.79 | 1.89 | 2.35 | 1.86 |
+| fastdec | random | 0.30 | 0.45 | 1.39 | 1.33 |
+| safedec | text | 0.74 | 1.64 | 2.16 | 1.64 |
+| safedec | random | 0.28 | 0.39 | 1.55 | 1.40 |
+| comp1 | text | 0.97 | 1.20 | 1.32 | 1.22 |
+| comp1 | random | 1.15 | 1.40 | 1.38 | 1.19 |
+| comp5 | text | 1.01 | 1.21 | 1.28 | 1.25 |
+| comp5 | random | 1.01 | 1.11 | 1.41 | 0.80 |
+| comp9 | text | 1.00 | 1.19 | 1.02 | 1.01 |
+| comp9 | random | 1.06 | 1.15 | 1.30 | 0.79 |
+
+macOS aarch64, Apple M4 Pro, JDK 25, one thread
+
+| operation | data | 100 B | 1 KiB | 64 KiB | 1 MiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| fastdec | text | 0.15 | 0.50 | 0.57 | 0.58 |
+| fastdec | random | 0.06 | 0.13 | 1.25 | 1.09 |
+| safedec | text | 0.14 | 0.55 | 0.68 | 0.65 |
+| safedec | random | 0.07 | 0.13 | 1.28 | 1.17 |
+| comp1 | text | 0.46 | 0.83 | 1.33 | 1.22 |
+| comp1 | random | 0.55 | 0.86 | 0.88 | 1.85 |
+| comp5 | text | 1.31 | 1.43 | 1.58 | 1.52 |
+| comp5 | random | 1.24 | 0.95 | 1.41 | 1.31 |
+| comp9 | text | 1.28 | 1.45 | 1.21 | 1.16 |
+| comp9 | random | 1.25 | 0.95 | 1.43 | 1.12 |
+
 
 ### Writing frames
 
