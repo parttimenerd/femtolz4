@@ -2,6 +2,7 @@ package me.bechberger.femtolz4;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.Objects;
 
 /**
  * Wraps an {@link InputStream} and reads the standard LZ4 frame format.
@@ -34,14 +35,22 @@ public final class LZ4FrameInputStream extends InputStream {
     private boolean blockIndependent;
     private boolean hasBlockChecksum;
     private boolean hasContentChecksum;
-    private byte[] blockBuf = new byte[0];
-    private byte[] compBuf  = new byte[0];  // reusable compressed-block read buffer
-    private byte[] depBuf = new byte[0];
-    private byte[] history = new byte[DEP_HISTORY];
+    private boolean hasContentSize;
+    private long declaredContentSize;
+    private long decodedContentSize;
+    private static final byte[] NO_BYTES = new byte[0];
+    // Buffers are allocated on demand and released on close(): an open, unread stream is cheap.
+    private byte[] blockBuf = NO_BYTES;
+    private byte[] compBuf  = NO_BYTES;  // reusable compressed-block read buffer
+    private byte[] depBuf = NO_BYTES;
+    private byte[] history = NO_BYTES;   // only needed for dependent blocks
     private int historyLen;
     private int    blockPos;
     private int    blockLen;
     private boolean eof;
+    private boolean closed;
+    /** Clean EOF was seen between frames: the next read polls for a new frame magic again. */
+    private boolean resumeAtFrameHeader;
 
     /**
      * Creates a decompressing stream that reads from {@code in}.
@@ -73,12 +82,15 @@ public final class LZ4FrameInputStream extends InputStream {
 
     @Override
     public int read() throws IOException {
+        ensureOpen();
         if (!refill()) return -1;
         return blockBuf[blockPos++] & 0xFF;
     }
 
     @Override
     public int read(byte[] b, int off, int len) throws IOException {
+        Objects.checkFromIndexSize(off, len, b.length);
+        ensureOpen();
         if (len == 0) return 0;
         if (!refill()) return -1;
         int n = Math.min(len, blockLen - blockPos);
@@ -89,12 +101,25 @@ public final class LZ4FrameInputStream extends InputStream {
 
     @Override
     public int available() {
-        if (eof) return 0;
+        if (eof || closed) return 0;
         return blockLen - blockPos;
     }
 
     @Override
-    public void close() throws IOException { in.close(); }
+    public void close() throws IOException {
+        if (closed) return;
+        closed = true;
+        try {
+            in.close();
+        } finally {
+            blockBuf = compBuf = depBuf = history = NO_BYTES;
+            blockPos = blockLen = historyLen = 0;
+        }
+    }
+
+    private void ensureOpen() throws IOException {
+        if (closed) throw new IOException("Stream closed");
+    }
 
     /** Ensure blockBuf has unread bytes. Returns false on EOF. */
     private boolean refill() throws IOException {
@@ -111,12 +136,18 @@ public final class LZ4FrameInputStream extends InputStream {
      * Returns false on true EOF.
      */
     private boolean readNextBlock() throws IOException {
+        if (resumeAtFrameHeader) {
+            resumeAtFrameHeader = false;
+            return tryNextFrame();
+        }
         int b0 = in.read();
-        if (b0 < 0) { eof = true; return false; } // EOF between frames
+        // Inside a frame the end mark is mandatory: EOF here is truncation.
+        if (b0 < 0) throw new LZ4Exception("unexpected EOF before frame end mark");
         int sizeField = b0 | (readByte() << 8) | (readByte() << 16) | (readByte() << 24);
 
         if (sizeField == 0) {
             // end mark
+            verifyContentSize();
             if (hasContentChecksum) verifyContentChecksum();
             if (readSingleFrame) { eof = true; return false; }
             return tryNextFrame();
@@ -133,17 +164,22 @@ public final class LZ4FrameInputStream extends InputStream {
     private boolean tryNextFrame() throws IOException {
         while (true) {
             int b0 = in.read();
-            if (b0 < 0) { eof = true; return false; } // clean EOF between frames
+            // Clean EOF between frames. The source may grow later (tailing a file), so do not
+            // latch EOF: the next read polls for a frame magic again.
+            if (b0 < 0) { resumeAtFrameHeader = true; return false; }
             int b1 = in.read();
             int b2 = in.read();
             int b3 = in.read();
-            if (b1 < 0 || b2 < 0 || b3 < 0) { eof = true; return false; } // truncated magic = EOF
+            if (b1 < 0 || b2 < 0 || b3 < 0) {
+                throw new LZ4Exception("unexpected EOF in frame magic");
+            }
             int magic = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
             if (magic == MAGIC) {
                 readFrameHeaderAfterMagic();
                 int sizeField = readLE32();
                 if (sizeField == 0) {
                     // empty frame — verify its content checksum and try again
+                    verifyContentSize();
                     if (hasContentChecksum) verifyContentChecksum();
                     continue;
                 }
@@ -184,10 +220,13 @@ public final class LZ4FrameInputStream extends InputStream {
             if (!blockIndependent) appendHistory(payload, 0, payloadLen);
         } else {
             if (blockIndependent) {
-                if (blockBuf.length < blockMaxSize) blockBuf = new byte[blockMaxSize];
+                if (blockBuf == compBuf || blockBuf.length < blockMaxSize) {
+                    blockBuf = new byte[blockMaxSize];
+                }
                 blockLen = LZ4.decompress(payload, 0, payloadLen, blockBuf, 0, blockMaxSize);
             } else {
                 int need = historyLen + blockMaxSize;
+                if (history.length < DEP_HISTORY) history = new byte[DEP_HISTORY];
                 if (depBuf.length < need) depBuf = new byte[need];
                 System.arraycopy(history, 0, depBuf, 0, historyLen);
                 blockLen = LZ4.decompressJavaWithMatchLowerBound(
@@ -197,15 +236,22 @@ public final class LZ4FrameInputStream extends InputStream {
                 appendHistory(blockBuf, 0, blockLen);
             }
         }
+        decodedContentSize += blockLen;
+        if (hasContentSize
+                && Long.compareUnsigned(decodedContentSize, declaredContentSize) > 0) {
+            throw new LZ4Exception("decoded content exceeds declared content size");
+        }
         if (hasContentChecksum) contentHasher.update(blockBuf, 0, blockLen);
         blockPos = 0;
         return true;
     }
 
     private void readFrameHeader() throws IOException {
+        boolean sawSkippableFrame = false;
         while (true) {
             int b0 = in.read();
             if (b0 < 0) {
+                if (sawSkippableFrame) { eof = true; return; }
                 throw new LZ4Exception("empty stream — no LZ4 frame");
             }
             int magic = b0 | (readByte() << 8) | (readByte() << 16) | (readByte() << 24);
@@ -217,6 +263,7 @@ public final class LZ4FrameInputStream extends InputStream {
                 // skippable frame: read size, skip data, try again
                 int skipSize = readSkippableFrameSize();
                 skipBytes(skipSize);
+                sawSkippableFrame = true;
                 continue;
             }
             throw new LZ4Exception("not an LZ4 frame (magic=0x" + Integer.toHexString(magic) + ")");
@@ -226,11 +273,13 @@ public final class LZ4FrameInputStream extends InputStream {
     private void readFrameHeaderAfterMagic() throws IOException {
         int flg = readByte();
         int bd  = readByte();
+        if ((flg & 0x02) != 0) throw new LZ4Exception("reserved FLG bit is set");
+        if ((bd & 0x8F) != 0) throw new LZ4Exception("reserved BD bit is set");
         int version = (flg >> 6) & 0x3;
         if (version != 1)
             throw new LZ4Exception("unsupported LZ4 frame version: " + version);
         blockIndependent = (flg & 0x20) != 0;
-        boolean hasContentSize = (flg & 0x08) != 0; // FLG bit 3
+        hasContentSize = (flg & 0x08) != 0; // FLG bit 3
         boolean hasDictId      = (flg & 0x01) != 0;  // FLG bit 0
         hasBlockChecksum       = (flg & 0x10) != 0;  // FLG bit 4
         hasContentChecksum     = (flg & 0x04) != 0;  // FLG bit 2
@@ -242,7 +291,14 @@ public final class LZ4FrameInputStream extends InputStream {
         desc[0] = (byte) flg;
         desc[1] = (byte) bd;
         int dp = 2;
-        if (hasContentSize) { for (int i = 0; i < 8; i++) desc[dp++] = (byte) readByte(); }
+        if (hasContentSize) {
+            declaredContentSize = 0;
+            for (int i = 0; i < 8; i++) {
+                int b = readByte();
+                desc[dp++] = (byte) b;
+                declaredContentSize |= (b & 0xFFL) << (8 * i);
+            }
+        }
         if (hasDictId)      { for (int i = 0; i < 4; i++) desc[dp++] = (byte) readByte(); }
 
         int hc = readByte();
@@ -251,14 +307,15 @@ public final class LZ4FrameInputStream extends InputStream {
             throw new LZ4Exception("header checksum mismatch");
 
         blockMaxSize = bdToBlockSize((bd >> 4) & 0x7);
-        if (blockBuf.length < blockMaxSize) blockBuf = new byte[blockMaxSize];
         blockLen = 0;
         blockPos = 0;
         historyLen = 0;
+        decodedContentSize = 0;
         contentHasher.reset();
     }
 
     private void appendHistory(byte[] data, int off, int len) {
+        if (history.length < DEP_HISTORY) history = new byte[DEP_HISTORY];
         if (len >= DEP_HISTORY) {
             System.arraycopy(data, off + len - DEP_HISTORY, history, 0, DEP_HISTORY);
             historyLen = DEP_HISTORY;
@@ -282,6 +339,12 @@ public final class LZ4FrameInputStream extends InputStream {
             case 7 -> 4 * 1024 * 1024;
             default -> throw new LZ4Exception("unknown BD block-size field: " + field);
         };
+    }
+
+    private void verifyContentSize() {
+        if (hasContentSize && decodedContentSize != declaredContentSize) {
+            throw new LZ4Exception("decoded content size does not match declared content size");
+        }
     }
 
     private void verifyContentChecksum() throws IOException {
@@ -313,7 +376,13 @@ public final class LZ4FrameInputStream extends InputStream {
         while (off < len) {
             int n = in.read(buf, off, len - off);
             if (n < 0) throw new LZ4Exception("unexpected EOF in block payload");
-            off += n;
+            if (n == 0) {
+                int b = in.read();
+                if (b < 0) throw new LZ4Exception("unexpected EOF in block payload");
+                buf[off++] = (byte) b;
+            } else {
+                off += n;
+            }
         }
     }
 

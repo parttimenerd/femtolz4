@@ -1,5 +1,7 @@
 package me.bechberger.femtolz4;
 
+import java.util.Objects;
+
 /**
  * xxHash-32 (seed=0).
  *
@@ -25,6 +27,7 @@ public final class XXHash32 {
      * @return the 32-bit hash
      */
     public static int hash(byte[] data, int off, int len) {
+        Objects.checkFromIndexSize(off, len, data.length);
         int p   = off;
         int end = off + len;
         int h;

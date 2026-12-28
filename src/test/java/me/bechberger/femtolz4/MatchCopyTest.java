@@ -1,5 +1,6 @@
 package me.bechberger.femtolz4;
 
+import net.jpountz.lz4.LZ4Factory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -230,15 +231,17 @@ class MatchCopyTest {
 
     // ── Native/Java output agreement ─────────────────────────────────────────
 
-    @Test void nativeAndJavaProduceSameOutput() {
-        // When both are available, native and Java must compress to the same bytes.
-        // (Not guaranteed by spec, but our implementations should agree for simple data.)
+    @Test void nativeAndJavaProduceReferenceCompatibleOutput() {
+        // Distinct LZ4 encoders need not emit identical bytes; both must be reference-readable.
         byte[] src = "the quick brown fox jumps over the lazy dog ".repeat(200).getBytes();
         byte[] native_ = LZ4.compress(src, 1);
         byte[] java_   = LZ4.compressJava(src, 1);
         // Both must round-trip
         assertArrayEquals(src, LZ4.decompress(native_, src.length), "native round-trip");
         assertArrayEquals(src, LZ4.decompress(java_,   src.length), "java round-trip");
+        var reference = LZ4Factory.safeInstance().safeDecompressor();
+        assertArrayEquals(src, reference.decompress(native_, src.length), "native -> reference");
+        assertArrayEquals(src, reference.decompress(java_, src.length), "java -> reference");
     }
 
     // ── decompress(byte[], int) convenience API ───────────────────────────────
@@ -258,8 +261,8 @@ class MatchCopyTest {
         // Over-declare by 1 byte — decompress returns the actual count,
         // result is trimmed to the actual decompressed size.
         byte[] result = LZ4.decompress(comp, src.length + 1);
-        assertTrue(result.length <= src.length + 1);
-        assertArrayEquals(src, Arrays.copyOf(result, src.length));
+        assertEquals(src.length, result.length, "one over-declared byte must be trimmed exactly");
+        assertArrayEquals(src, result);
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────

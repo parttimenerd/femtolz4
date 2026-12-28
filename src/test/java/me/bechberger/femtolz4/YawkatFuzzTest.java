@@ -28,7 +28,7 @@ import static org.junit.jupiter.api.Assertions.*;
  *   2. Last 5 bytes of input must be literals (PADDING_LITERALS=5)
  *   3. Last match must start >= MFLIMIT=12 bytes before end of input
  *
- * Bug-hunting focus:
+ * Focus:
  *   - MFLIMIT=12 boundary: matches near end of block
  *   - compressFast2Way (chain=0): 2-way LRU table, sentinel math, skip logic
  *   - compressChain2 (chain=2): speculative 2-probe OOO, lazy matching

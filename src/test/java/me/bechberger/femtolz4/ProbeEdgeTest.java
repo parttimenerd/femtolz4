@@ -14,7 +14,7 @@ import java.util.stream.Stream;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Third round of bug-hunting tests.  Probes areas not yet covered:
+ * Edge-case probes.  Probes areas not yet covered:
  *
  *  A. srcLen near PADDING boundary (1–10)
  *  B. Back-to-back matches — litLen=0 token sequences
@@ -135,27 +135,19 @@ class ProbeEdgeTest {
         0x3FFF0000,  // large but sentinel still positive
         0x7FFF0000,  // sentinel just positive
         0x7FFFFFFF - 0x10000 - 1,  // sentinel near zero
-        0x7FFFFFFF - 0x10000,      // sentinel = -1
-        0x7FFFFFFF - 1,            // sentinel deeply negative
-        Integer.MAX_VALUE          // sentinel = MAX_VALUE - WINDOW_SIZE - 1
+        0x7FFFFFFF - 0x10000       // sentinel = -1
     })
     void largeSrcOffSentinelBoundary(int srcOff) {
         // Allocate a minimal buffer at the given offset. Content: a short repetitive pattern
         // so the compressor must find a match (or emit literals safely).
         int srcLen = 128;
-        // We can't actually allocate a 2GB array — create a virtual-offset test via
-        // compressJava which uses srcOff directly.
+        // The array only has to reach srcOff + srcLen: a heap of that size is needed (see assumption).
         byte[] bigSrc;
         long bigSize = (long) srcOff + srcLen + 8;
-        if (bigSize > 200_000_000L) {
-            // Skip if this would require a > 200 MB allocation
-            return;
-        }
-        try {
-            bigSrc = new byte[(int) bigSize];
-        } catch (OutOfMemoryError e) {
-            return;
-        }
+        // The fixture is an array that ends just behind srcOff: it needs a JVM heap of that size.
+        org.junit.jupiter.api.Assumptions.assumeTrue(bigSize * 3 / 2 <= Runtime.getRuntime().maxMemory(),
+            () -> "needs a heap of about " + (bigSize * 3 / 2 >> 20) + " MiB (set -Xmx or surefire argLine)");
+        bigSrc = new byte[(int) bigSize];
         for (int i = 0; i < srcLen; i++) bigSrc[srcOff + i] = (byte) (i % 8);
 
         byte[] compBuf = new byte[LZ4.maxCompressedLength(srcLen)];

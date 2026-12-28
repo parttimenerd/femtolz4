@@ -1,9 +1,8 @@
 /*
  * JNI bindings for femtolz4.
  *
- * Compress uses the minimal lz4 implementation via a thread-local stream,
- * avoiding per-call malloc and memset overhead.
- * Decompress is a C port of LZ4.java's decompress() method.
+ * Compress uses per-call scratch state so native allocations cannot outlive
+ * short-lived worker threads. Decompress is a C port of LZ4.java's method.
  */
 
 /* Pull in the minimal lz4 implementation directly. */
@@ -13,31 +12,6 @@
 #include <stdint.h>
 #include <string.h>
 
-/* chain=1 fast path: uint64_t[LZ4_HASH_SIZE_FAST] table (64 KB).
-   Each slot: bits[63:32] = 4-byte src value, bits[31:0] = position.
-   Reset to sentinel 0x80 per call so stale entries never match across calls. */
-static _Thread_local uint64_t *tl_htab = NULL;
-
-static uint64_t *get_htab(void)
-{
-    if (!tl_htab) {
-        tl_htab = (uint64_t *)malloc(LZ4_HASH_SIZE_FAST * sizeof(uint64_t));
-        if (tl_htab)
-            memset(tl_htab, 0x80, LZ4_HASH_SIZE_FAST * sizeof(uint64_t));
-    }
-    return tl_htab;
-}
-
-/* chain>=2: full stream (head[] + tail[]), reset each call. */
-static _Thread_local lz4_stream_t *tl_stream = NULL;
-
-static lz4_stream_t *get_stream(void)
-{
-    if (!tl_stream)
-        tl_stream = (lz4_stream_t *)malloc(sizeof(lz4_stream_t));
-    return tl_stream;
-}
-
 #define D_MIN_MATCH 4
 
 /*
@@ -46,10 +20,20 @@ static lz4_stream_t *get_stream(void)
  * surrounding scalar control flow.
  */
 #if defined(__x86_64__) || defined(_M_X64)
-__attribute__((target("avx2")))
+#define FEMTO_AVX2 __attribute__((target("avx2")))
+#else
+#define FEMTO_AVX2
 #endif
-static int femto_decompress(const uint8_t *src, int src_off, int src_len,
-                             uint8_t *dst,       int dst_off, int dst_len)
+/*
+ * fast == 0: block decoder, the whole source is the block; returns the number of bytes produced.
+ * fast == 1: fast-decompressor semantics (lz4-java's fastDecompressor): stop as soon as dst_len
+ *            bytes are restored, ignore trailing source bytes, return the number of compressed
+ *            bytes consumed; -10 if the source ends before dst_len bytes were produced.
+ * Specialised by the always_inline wrappers below, so the block decoder is unchanged.
+ */
+FEMTO_AVX2 __attribute__((always_inline)) static inline
+int femto_decompress_ex(const uint8_t *src, int src_off, int src_len,
+                        uint8_t *dst,       int dst_off, int dst_len, const int fast)
 {
     int ip      = src_off;
     int src_end = src_off + src_len;
@@ -94,6 +78,7 @@ static int femto_decompress(const uint8_t *src, int src_off, int src_len,
         ip += (int)lit_len;
         op += (int)lit_len;
 
+        if (fast && op == dst_end) return ip - src_off;
         if (ip >= src_end) break; /* last sequence has no match */
 
         if (ip + 2 > src_end) return -4;
@@ -165,8 +150,23 @@ static int femto_decompress(const uint8_t *src, int src_off, int src_len,
                 __builtin_memcpy(d + c, d + c - period, (size_t)(rem - c));
         }
         op += (int)match_len;
+        if (fast && op == dst_end) return ip - src_off;
+        if (ip >= src_end) return -9; /* a match cannot be the final sequence */
     }
+    if (fast) return -10; /* source ended before dst_len bytes were restored */
     return op - dst_off;
+}
+
+FEMTO_AVX2 static int femto_decompress(const uint8_t *src, int src_off, int src_len,
+                                       uint8_t *dst,       int dst_off, int dst_len)
+{
+    return femto_decompress_ex(src, src_off, src_len, dst, dst_off, dst_len, 0);
+}
+
+FEMTO_AVX2 static int femto_decompress_fast(const uint8_t *src, int src_off, int src_len,
+                                            uint8_t *dst,       int dst_off, int dst_len)
+{
+    return femto_decompress_ex(src, src_off, src_len, dst, dst_off, dst_len, 1);
 }
 
 /*
@@ -222,9 +222,13 @@ Java_me_bechberger_femtolz4_NativeLZ4_compress(JNIEnv *env, jclass cls,
         (*env)->ReleasePrimitiveArrayCritical(env, jSrc, src, JNI_ABORT);
         return 0;
     }
-    uint64_t     *htab = max_chain == 1 ? get_htab() : NULL;
-    lz4_stream_t *s    = max_chain == 1 ? NULL       : get_stream();
-    if ((max_chain == 1 && !htab) || (max_chain != 1 && !s)) {
+    /* Owned per-call state cannot survive a dead worker thread. The chain=1 table lives on the
+       stack (32 KB; lz4__compress_dispatch resets it on every call, so it is not reset here again);
+       the chain>=2 stream is malloc'ed per call. */
+    uint64_t      htab_buf[LZ4_HASH_SIZE_FAST];
+    uint64_t     *htab = max_chain == 1 ? htab_buf : NULL;
+    lz4_stream_t *s    = max_chain == 1 ? NULL : (lz4_stream_t *)malloc(sizeof(lz4_stream_t));
+    if (max_chain != 1 && !s) {
         (*env)->ReleasePrimitiveArrayCritical(env, jDst, dst, 0);
         (*env)->ReleasePrimitiveArrayCritical(env, jSrc, src, JNI_ABORT);
         return 0;
@@ -233,6 +237,7 @@ Java_me_bechberger_femtolz4_NativeLZ4_compress(JNIEnv *env, jclass cls,
                      (const uint8_t *)(src + src_off),
                      (uint8_t *)(dst + dst_off),
                      src_len, max_chain, htab);
+    free(s);
     (*env)->ReleasePrimitiveArrayCritical(env, jDst, dst, 0);
     (*env)->ReleasePrimitiveArrayCritical(env, jSrc, src, JNI_ABORT);
     return result;
@@ -253,6 +258,27 @@ Java_me_bechberger_femtolz4_NativeLZ4_decompress(JNIEnv *env, jclass cls,
     }
     int result = femto_decompress((const uint8_t *)src, src_off, src_len,
                                   (uint8_t *)dst,       dst_off, dst_len);
+    (*env)->ReleasePrimitiveArrayCritical(env, jDst, dst, 0);
+    (*env)->ReleasePrimitiveArrayCritical(env, jSrc, src, JNI_ABORT);
+    return result;
+}
+
+/* Fast-decompressor semantics: returns the compressed bytes consumed, or negative on error. */
+JNIEXPORT jint JNICALL
+Java_me_bechberger_femtolz4_NativeLZ4_decompressFast(JNIEnv *env, jclass cls,
+    jbyteArray jSrc, jint src_off, jint src_len,
+    jbyteArray jDst, jint dst_off, jint dst_len)
+{
+    (void)cls;
+    jbyte *src = (*env)->GetPrimitiveArrayCritical(env, jSrc, NULL);
+    if (!src) return -1;
+    jbyte *dst = (*env)->GetPrimitiveArrayCritical(env, jDst, NULL);
+    if (!dst) {
+        (*env)->ReleasePrimitiveArrayCritical(env, jSrc, src, JNI_ABORT);
+        return -1;
+    }
+    int result = femto_decompress_fast((const uint8_t *)src, src_off, src_len,
+                                       (uint8_t *)dst,       dst_off, dst_len);
     (*env)->ReleasePrimitiveArrayCritical(env, jDst, dst, 0);
     (*env)->ReleasePrimitiveArrayCritical(env, jSrc, src, JNI_ABORT);
     return result;

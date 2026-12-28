@@ -89,6 +89,15 @@ class DecompressorFuzzTest {
         return buf.toByteArray();
     }
 
+    private static void assertRejected(byte[] block, int dstLen) {
+        assertThrows(LZ4Exception.class, () -> LZ4Java.decompressJava(block, dstLen));
+        if (LZ4.isNativeAvailable()) {
+            byte[] dst = new byte[dstLen];
+            assertThrows(LZ4Exception.class,
+                    () -> LZ4.decompress(block, 0, block.length, dst, 0, dstLen));
+        }
+    }
+
     private static void assertSafeJava(byte[] block, int dstLen) {
         try {
             LZ4Java.decompressJava(block, dstLen);
@@ -350,7 +359,8 @@ class DecompressorFuzzTest {
         byte[] out1 = LZ4Java.decompressJava(comp, src.length);
         byte[] dst = new byte[src.length];
         LZ4Java.decompressJavaWithMatchLowerBound(padded, srcOff, comp.length, dst, 0, src.length, 0);
-        assertArrayEquals(out1, dst, "srcOff=" + srcOff);
+        assertArrayEquals(src, out1, "unshifted original, srcOff=" + srcOff);
+        assertArrayEquals(src, dst, "shifted original, srcOff=" + srcOff);
     }
 
     @Property
@@ -520,23 +530,20 @@ class DecompressorFuzzTest {
     @Test void zeroOffsetIsRejected() {
         // token(1 lit, 0 mex) 'A' offset=0x0000 => zero offset must be rejected
         byte[] block = {0x10, 'A', 0x00, 0x00, 0x00};
-        assertSafeJava(block, 100);
-        assertSafeNative(block, 100);
+        assertRejected(block, 100);
     }
 
     @Test void offsetLargerThanOutputSoFarIsRejected() {
         // 4 literals, then offset=8 (but only 4 bytes written) — back-ref before start
         byte[] block = {0x40, 'A', 'B', 'C', 'D', 0x08, 0x00, 0x00};
-        assertSafeJava(block, 100);
-        assertSafeNative(block, 100);
+        assertRejected(block, 100);
     }
 
     @Test void maxOffsetLiterallyMaxUInt16() {
         // offset = 0xFFFF = 65535: only valid if output so far >= 65535 bytes
         // With just 4 literals, this must be rejected
         byte[] block = {0x40, 'A', 'B', 'C', 'D', (byte) 0xFF, (byte) 0xFF, 0x00};
-        assertSafeJava(block, 100);
-        assertSafeNative(block, 100);
+        assertRejected(block, 100);
     }
 
     @Test void literalLengthExactly255LevelOverflow() {

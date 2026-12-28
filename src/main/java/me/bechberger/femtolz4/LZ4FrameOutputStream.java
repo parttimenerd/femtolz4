@@ -2,6 +2,7 @@ package me.bechberger.femtolz4;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.util.Objects;
 
 /**
  * Wraps an {@link OutputStream} and writes the standard LZ4 frame format.
@@ -29,15 +30,16 @@ import java.io.OutputStream;
 public final class LZ4FrameOutputStream extends OutputStream {
 
     private static final int[] BLOCK_SIZES = {64 * 1024, 256 * 1024, 1024 * 1024, 4 * 1024 * 1024};
+    private static final byte[] NO_BYTES = new byte[0];
 
     /** Default block size: 4 MiB. */
     public static final int DEFAULT_BLOCK_SIZE = 4 << 20;
 
     private final OutputStream out;
     private final int blockSize;
-    private final LZ4.Compressor compressor;
-    private final byte[] inputBuf;
-    private final byte[] compBuf;
+    private LZ4.Compressor compressor;
+    private byte[] inputBuf = NO_BYTES;
+    private byte[] compBuf = NO_BYTES;
     private int inputPos;
     private boolean headerWritten;
     private boolean closed;
@@ -48,11 +50,9 @@ public final class LZ4FrameOutputStream extends OutputStream {
      * @param blockSize bytes per block; must be 64 KiB, 256 KiB, 1 MiB, or 4 MiB
      */
     public LZ4FrameOutputStream(OutputStream out, int blockSize, LZ4.Compressor compressor) {
-        this.out        = out;
+        this.out        = Objects.requireNonNull(out, "out");
         this.blockSize  = validateBlockSize(blockSize);
-        this.compressor = compressor;
-        this.inputBuf   = new byte[this.blockSize];
-        this.compBuf    = new byte[LZ4.maxCompressedLength(this.blockSize)];
+        this.compressor = Objects.requireNonNull(compressor, "compressor");
     }
 
     /** Wraps {@code out} using the given compressor and the default block size. */
@@ -85,6 +85,7 @@ public final class LZ4FrameOutputStream extends OutputStream {
     public void write(int b) throws IOException {
         ensureOpen();
         ensureHeader();
+        ensureInputBuffer();
         inputBuf[inputPos++] = (byte) b;
         if (inputPos == blockSize) flushBlock();
     }
@@ -92,6 +93,7 @@ public final class LZ4FrameOutputStream extends OutputStream {
     @Override
     public void write(byte[] b, int off, int len) throws IOException {
         ensureOpen();
+        Objects.checkFromIndexSize(off, len, b.length);
         ensureHeader();
         while (len > 0) {
             if (inputPos == 0 && len >= blockSize) {
@@ -100,6 +102,7 @@ public final class LZ4FrameOutputStream extends OutputStream {
                 off += blockSize;
                 len -= blockSize;
             } else {
+                ensureInputBuffer();
                 int chunk = Math.min(len, blockSize - inputPos);
                 System.arraycopy(b, off, inputBuf, inputPos, chunk);
                 inputPos += chunk;
@@ -126,11 +129,26 @@ public final class LZ4FrameOutputStream extends OutputStream {
     public void close() throws IOException {
         if (closed) return;
         closed = true;
-        ensureHeader();
-        if (inputPos > 0) flushBlock();
-        writeLE32(0);        // end mark
-        out.flush();
-        out.close();
+        try {
+            try {
+                ensureHeader();
+                if (inputPos > 0) flushBlock();
+                writeLE32(0); // end mark
+                out.flush();
+            } catch (IOException | RuntimeException | Error failure) {
+                try {
+                    out.close();
+                } catch (IOException | RuntimeException | Error closeFailure) {
+                    failure.addSuppressed(closeFailure);
+                }
+                throw failure;
+            }
+            out.close();
+        } finally {
+            inputBuf = compBuf = NO_BYTES;
+            compressor = null;
+            inputPos = 0;
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -139,19 +157,21 @@ public final class LZ4FrameOutputStream extends OutputStream {
         if (closed) throw new IOException("Stream closed");
     }
 
+    private void ensureInputBuffer() {
+        if (inputBuf.length < blockSize) inputBuf = new byte[blockSize];
+    }
+
     private void ensureHeader() throws IOException {
         if (headerWritten) return;
-        headerWritten = true;
-        // magic (LE)
-        out.write(0x04); out.write(0x22); out.write(0x4D); out.write(0x18);
         // FLG=0x60: version=01, block_independent=1, no content/block checksums
         byte flg = 0x60;
         byte bd  = bdByte(blockSize);
-        out.write(flg);
-        out.write(bd);
         // HC = (xxhash32(FLG ‖ BD) >> 8) & 0xFF
-        byte[] tmp = {flg, bd};
-        out.write((XXHash32.hash(tmp, 0, 2) >> 8) & 0xFF);
+        byte[] fd = {flg, bd};
+        int hc = (XXHash32.hash(fd, 0, 2) >> 8) & 0xFF;
+        // magic (LE), FLG, BD, HC in one write: one call (and one packet) per header
+        out.write(new byte[] {0x04, 0x22, 0x4D, 0x18, flg, bd, (byte) hc}, 0, 7);
+        headerWritten = true;
     }
 
     private void flushBlock() throws IOException {
@@ -160,6 +180,8 @@ public final class LZ4FrameOutputStream extends OutputStream {
     }
 
     private void flushBlock(byte[] src, int srcOff, int srcLen) throws IOException {
+        int needed = LZ4.maxCompressedLength(srcLen);
+        if (compBuf.length < needed) compBuf = new byte[needed];
         int comp    = compressor.compress(src, srcOff, srcLen, compBuf, 0, compBuf.length);
         boolean raw = comp >= srcLen;
         int payload = raw ? srcLen : comp;
@@ -172,10 +194,7 @@ public final class LZ4FrameOutputStream extends OutputStream {
     }
 
     private void writeLE32(int v) throws IOException {
-        out.write( v         & 0xFF);
-        out.write((v >>>  8) & 0xFF);
-        out.write((v >>> 16) & 0xFF);
-        out.write((v >>> 24) & 0xFF);
+        out.write(new byte[] {(byte) v, (byte) (v >>> 8), (byte) (v >>> 16), (byte) (v >>> 24)}, 0, 4);
     }
 
     private static int validateBlockSize(int blockSize) {

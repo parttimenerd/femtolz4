@@ -1,6 +1,7 @@
 package me.bechberger.femtolz4;
 
 import java.util.Arrays;
+import java.util.Objects;
 
 /**
  * Pure-Java LZ4 block compressor and decompressor — dispatch layer only.
@@ -52,6 +53,14 @@ public final class LZ4 {
      */
     @FunctionalInterface
     public interface Decompressor {
+        /**
+         * Restores exactly {@code originalLen} bytes into {@code dst[dstOff..)}, reading the block from
+         * {@code src[srcOff..)}. Bytes after the block are ignored.
+         *
+         * @return the number of compressed bytes consumed (the offset of whatever follows the block)
+         * @throws LZ4Exception if the data is malformed or ends before {@code originalLen} bytes were produced
+         * @throws IndexOutOfBoundsException if an offset or length is outside its array
+         */
         int decompress(byte[] src, int srcOff,
                        byte[] dst, int dstOff, int originalLen);
     }
@@ -103,18 +112,23 @@ public final class LZ4 {
     public static Compressor compressor(int level) {
         int chain = levelToChain(level);
         if (NativeLZ4.AVAILABLE && chain > 0) {
-            return (src, srcOff, srcLen, dst, dstOff, maxDestLen) -> {
+            Compressor direct = (src, srcOff, srcLen, dst, dstOff, maxDestLen) -> {
+                if (srcLen == 0) {
+                    dst[dstOff] = 0; // standard empty block: a single zero token
+                    return 1;
+                }
                 int repeatedSamples = (srcLen >= X86_NATIVE_CHAIN_SAMPLE_MIN)
                     ? LZ4Java.countRepeatedSamples(src, srcOff, srcLen) : 0;
                 boolean useJava = chain == 1 && repeatedSamples >= 2 && repeatedSamples < 6;
                 if (!useJava) {
-                    int n = NativeLZ4.compress(src, srcOff, srcLen, dst, dstOff,
-                                               dst.length - dstOff, chain);
+                    int n = NativeLZ4.compress(src, srcOff, srcLen, dst, dstOff, maxDestLen, chain);
                     if (n > 0) return n;
                 }
-                return new LZ4Java(chain).compressJavaImpl(src, srcOff, srcLen, dst, dstOff, chain,
-                                                            repeatedSamples);
+                return new LZ4Java(chain).compressJavaImpl(
+                        src, srcOff, srcLen, dst, dstOff, chain, repeatedSamples);
             };
+            return (src, srcOff, srcLen, dst, dstOff, maxDestLen) ->
+                    compressWithLimit(src, srcOff, srcLen, dst, dstOff, maxDestLen, direct);
         }
         return compressorJavaForChain(chain);
     }
@@ -134,6 +148,25 @@ public final class LZ4 {
         return new LZ4Java(chain);
     }
 
+    static int compressWithLimit(byte[] src, int srcOff, int srcLen,
+                                 byte[] dst, int dstOff, int maxDestLen,
+                                 Compressor direct) {
+        Objects.requireNonNull(src, "src");
+        Objects.requireNonNull(dst, "dst");
+        Objects.checkFromIndexSize(srcOff, srcLen, src.length);
+        Objects.checkFromIndexSize(dstOff, maxDestLen, dst.length);
+        // The block-format worst case (what lz4-java's maxCompressedLength reports): a buffer of this
+        // size is enough for the encoders, so a caller sized by lz4-java's formula needs no copy.
+        if (maxDestLen >= (long) srcLen + srcLen / 255 + 16) {
+            return direct.compress(src, srcOff, srcLen, dst, dstOff, maxDestLen);
+        }
+        byte[] tmp = new byte[maxCompressedLength(srcLen)];
+        int n = direct.compress(src, srcOff, srcLen, tmp, 0, tmp.length);
+        if (n > maxDestLen) throw new LZ4Exception("maxDestLen is too small");
+        System.arraycopy(tmp, 0, dst, dstOff, n);
+        return n;
+    }
+
     private static int levelToChain(int level) {
         level = Math.max(LEVEL_FAST, Math.min(LEVEL_MAX, level));
         return switch (level) {
@@ -150,10 +183,28 @@ public final class LZ4 {
 
     /** Returns a fast decompressor. Equivalent to lz4-java's {@code fastDecompressor()}. */
     public static Decompressor decompress() {
-        return (src, srcOff, dst, dstOff, originalLen) -> {
-            decompress(src, srcOff, src.length - srcOff, dst, dstOff, originalLen);
-            return originalLen;
-        };
+        return LZ4::decompressFast;
+    }
+
+    /**
+     * Fast-decompressor semantics: restores exactly {@code originalLen} bytes, ignores trailing source
+     * bytes and returns the number of compressed bytes consumed. Native when loaded, else (and on any
+     * native error, which then reports the precise failure) the Java decoder.
+     */
+    static int decompressFast(byte[] src, int srcOff, byte[] dst, int dstOff, int originalLen) {
+        Objects.requireNonNull(src, "src");
+        Objects.requireNonNull(dst, "dst");
+        Objects.checkFromIndexSize(dstOff, originalLen, dst.length);
+        if (srcOff < 0 || srcOff > src.length) {
+            throw new IndexOutOfBoundsException("srcOff " + srcOff + " out of bounds for length " + src.length);
+        }
+        int srcLen = src.length - srcOff;
+        if (srcLen == 0) throw new LZ4Exception("empty compressed input");
+        if (NativeLZ4.AVAILABLE) {
+            int n = NativeLZ4.decompressFast(src, srcOff, srcLen, dst, dstOff, originalLen);
+            if (n >= 0) return n;
+        }
+        return LZ4Java.decompressJavaImpl(src, srcOff, srcLen, dst, dstOff, originalLen, dstOff, true);
     }
 
     /** Returns a decompressor. */
@@ -185,15 +236,19 @@ public final class LZ4 {
 
     /** Returns a decompressor that always uses the pure-Java path. */
     public static Decompressor decompressJava() {
-        return (src, srcOff, dst, dstOff, originalLen) -> {
-            LZ4Java.decompressJavaImpl(src, srcOff, src.length - srcOff, dst, dstOff, originalLen, dstOff);
-            return originalLen;
-        };
+        return (src, srcOff, dst, dstOff, originalLen) ->
+                LZ4Java.decompressJavaImpl(src, srcOff, src.length - srcOff,
+                        dst, dstOff, originalLen, dstOff, true);
     }
 
     /** Worst-case output size for {@code srcLen} uncompressed bytes. */
     public static int maxCompressedLength(int srcLen) {
-        return srcLen + 16 + (srcLen / 255) + 1;
+        if (srcLen < 0) throw new IllegalArgumentException("length must be >= 0, got " + srcLen);
+        long bound = (long) srcLen + 16 + (srcLen / 255) + 1;
+        if (bound > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("length too large for a compressed block bound: " + srcLen);
+        }
+        return (int) bound;
     }
 
 
@@ -218,7 +273,16 @@ public final class LZ4 {
      */
     public static int compress(byte[] src, int srcOff, int srcLen,
                                byte[] dst, int dstOff, int maxChain) {
-        if (srcLen == 0) return 0;
+        return compressWithLimit(src, srcOff, srcLen, dst, dstOff, dst == null ? 0 : dst.length - dstOff,
+                (s, so, sl, d, doff, ignored) -> compressDirect(s, so, sl, d, doff, maxChain));
+    }
+
+    private static int compressDirect(byte[] src, int srcOff, int srcLen,
+                                      byte[] dst, int dstOff, int maxChain) {
+        if (srcLen == 0) {
+            dst[dstOff] = 0; // standard empty block: a single zero token
+            return 1;
+        }
         if (NativeLZ4.AVAILABLE && maxChain > 0) {
             int repeatedSamples = (srcLen >= X86_NATIVE_CHAIN_SAMPLE_MIN)
                 ? LZ4Java.countRepeatedSamples(src, srcOff, srcLen) : 0;
@@ -228,8 +292,8 @@ public final class LZ4 {
                 if (n > 0) return n;
             }
         }
-        return new LZ4Java(maxChain).compressJavaImpl(src, srcOff, srcLen, dst, dstOff, maxChain,
-                                                       SAMPLE_COUNT_UNKNOWN);
+        return new LZ4Java(maxChain).compressJavaImpl(
+                src, srcOff, srcLen, dst, dstOff, maxChain, SAMPLE_COUNT_UNKNOWN);
     }
 
     /** Convenience: fast compress, returns a trimmed copy. */
@@ -267,8 +331,7 @@ public final class LZ4 {
     /** Pure-Java compress with offsets — no allocation. */
     static int compressJava(byte[] src, int srcOff, int srcLen,
                             byte[] dst, int dstOff, int maxChain) {
-        return new LZ4Java(maxChain).compressJavaImpl(src, srcOff, srcLen, dst, dstOff, maxChain,
-                                                       SAMPLE_COUNT_UNKNOWN);
+        return LZ4Java.compressJava(src, srcOff, srcLen, dst, dstOff, maxChain);
     }
 
 
@@ -281,6 +344,11 @@ public final class LZ4 {
      */
     public static int decompress(byte[] src, int srcOff, int srcLen,
                                  byte[] dst, int dstOff, int dstLen) {
+        Objects.requireNonNull(src, "src");
+        Objects.requireNonNull(dst, "dst");
+        Objects.checkFromIndexSize(srcOff, srcLen, src.length);
+        Objects.checkFromIndexSize(dstOff, dstLen, dst.length);
+        if (srcLen == 0) throw new LZ4Exception("empty compressed input");
         if (NativeLZ4.AVAILABLE) {
             int n = NativeLZ4.decompress(src, srcOff, srcLen, dst, dstOff, dstLen);
             if (n >= 0) return n;

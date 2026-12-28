@@ -22,6 +22,9 @@ class MainTest {
         ByteArrayOutputStream err = new ByteArrayOutputStream();
         assertEquals(0, Main.run(new String[]{"compress", input.toString(), compressed.toString(), "5"},
                 new PrintStream(err, true, StandardCharsets.UTF_8)));
+        try (var in = new net.jpountz.lz4.LZ4FrameInputStream(Files.newInputStream(compressed))) {
+            assertArrayEquals(data, in.readAllBytes(), "CLI output must be readable by the reference decoder");
+        }
         assertEquals(0, Main.run(new String[]{"decompress", compressed.toString(), restored.toString()},
                 new PrintStream(err, true, StandardCharsets.UTF_8)));
         assertArrayEquals(data, Files.readAllBytes(restored));

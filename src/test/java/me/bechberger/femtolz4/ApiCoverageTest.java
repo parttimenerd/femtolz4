@@ -38,10 +38,8 @@ class ApiCoverageTest {
 
     // ── LZ4 constant sanity ───────────────────────────────────────────────────
 
-    @Test void isNativeAvailableReturnsBooleanWithoutThrowing() {
-        // Just must not throw; result is platform-dependent
-        boolean v = LZ4.isNativeAvailable();
-        assertTrue(v || !v); // always true, just checking no exception
+    @Test void nativeAvailabilityReflectsLoaderState() {
+        assertEquals(NativeLZ4.AVAILABLE, LZ4.isNativeAvailable());
     }
 
     // ── maxCompressedLength ──────────────────────────────────────────────────
@@ -189,7 +187,7 @@ class ApiCoverageTest {
         byte[] comp = LZ4.compress(src, 1);
         byte[] out = new byte[src.length];
         int n = d.decompress(comp, 0, out, 0, src.length);
-        assertEquals(src.length, n);
+        assertEquals(comp.length, n, "fast decompressors return the compressed bytes consumed");
         assertArrayEquals(src, out);
     }
 
@@ -201,12 +199,13 @@ class ApiCoverageTest {
         byte[] padded = new byte[pad + comp.length];
         System.arraycopy(comp, 0, padded, pad, comp.length);
 
-        LZ4.Decompressor d = LZ4.decompress();
         byte[] out = new byte[src.length];
-        // decompress from padded[pad..]
-        int n = LZ4.decompress(padded, pad, comp.length, out, 0, src.length);
-        assertEquals(src.length, n);
-        assertArrayEquals(src, out);
+        for (LZ4.Decompressor d : new LZ4.Decompressor[]{LZ4.decompress(), LZ4.decompressJava()}) {
+            // Exercise each handle itself: using the static overload would not test srcOff forwarding.
+            int n = d.decompress(padded, pad, out, 0, src.length);
+            assertEquals(comp.length, n, "fast decompressors return the compressed bytes consumed");
+            assertArrayEquals(src, out);
+        }
     }
 
     // ── Pure-Java path explicit ──────────────────────────────────────────────
@@ -245,7 +244,7 @@ class ApiCoverageTest {
         byte[] comp = LZ4.compress(src, 1);
         byte[] out = new byte[src.length];
         int n = d.decompress(comp, 0, out, 0, src.length);
-        assertEquals(src.length, n);
+        assertEquals(comp.length, n, "fast decompressors return the compressed bytes consumed");
         assertArrayEquals(src, out);
     }
 
@@ -275,7 +274,7 @@ class ApiCoverageTest {
         byte[] comp = LZ4.compress(src, 1);
         byte[] out = new byte[src.length];
         int n = d.decompress(comp, 0, out, 0, src.length);
-        assertEquals(src.length, n);
+        assertEquals(comp.length, n, "fast decompressors return the compressed bytes consumed");
         assertArrayEquals(src, out);
     }
 
@@ -497,9 +496,11 @@ class ApiCoverageTest {
     @Test void hashWithNonZeroOff() {
         byte[] data = new byte[200];
         new Random(42).nextBytes(data);
-        // hash(data, 50, 100) must equal hash of the sub-array
+        // The reference oracle keeps this from becoming only a self-consistency check.
         byte[] sub = Arrays.copyOfRange(data, 50, 150);
-        assertEquals(XXHash32.hash(data, 50, 100), XXHash32.hash(sub, 0, 100));
+        int expected = net.jpountz.xxhash.XXHashFactory.safeInstance().hash32().hash(data, 50, 100, 0);
+        assertEquals(expected, XXHash32.hash(data, 50, 100));
+        assertEquals(expected, XXHash32.hash(sub, 0, 100));
     }
 
     @Test void hashOfEmptyIsConsistent() {

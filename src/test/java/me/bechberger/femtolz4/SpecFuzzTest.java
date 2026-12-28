@@ -4,7 +4,6 @@ import net.jpountz.lz4.LZ4Factory;
 import net.jpountz.lz4.LZ4FastDecompressor;
 import net.jqwik.api.*;
 import net.jqwik.api.constraints.*;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
@@ -298,7 +297,9 @@ class SpecFuzzTest {
 
         // Walk the block and find the position of the last non-final sequence
         int ip = 0;
-        int lastMatchEndInSrc = -1; // tracks max op after each match in the decoded stream
+        int lastMatchStart = -1;
+        int lastMatchEndInSrc = -1;
+        int finalLiteralLength = -1;
         int op = 0;
         while (ip < comp.length) {
             int token = comp[ip++] & 0xFF;
@@ -309,7 +310,11 @@ class SpecFuzzTest {
             }
             ip += (int) litLen;
             op += (int) litLen;
-            if (ip >= comp.length) break; // final literal-only sequence
+            if (ip >= comp.length) {
+                finalLiteralLength = (int) litLen;
+                break; // final literal-only sequence
+            }
+            lastMatchStart = op;
             ip += 2; // skip offset
             int mex = token & 0xF;
             long matchLen = 4 + mex;
@@ -322,11 +327,15 @@ class SpecFuzzTest {
             lastMatchEndInSrc = op + (int) matchLen;
             op += (int) matchLen;
         }
-        // The last match must end at or before srcLen - PADDING_LITERALS = srcLen - 5,
-        // and must start at or before srcLen - MFLIMIT = srcLen - 12.
-        // lastMatchEndInSrc is the end position; start = end - matchLen.
-        // We only check that the block round-trips correctly (the constraint is
-        // verified transitively by yawkat accepting the output).
+        if (lastMatchStart >= 0) {
+            assertTrue(lastMatchStart <= src.length - 12,
+                "S7 last match starts at " + lastMatchStart + " for srcLen=" + src.length);
+            assertTrue(lastMatchEndInSrc <= src.length - 5,
+                "S6 last match ends at " + lastMatchEndInSrc + " for srcLen=" + src.length);
+            assertTrue(finalLiteralLength >= 5,
+                "S6 only " + finalLiteralLength + " final literals for srcLen=" + src.length);
+        }
+        // Reference interoperability is an additional oracle, not a substitute for positional assertions.
         if (src.length >= 16) {
             byte[] dst = new byte[src.length];
             YAWKAT_DEC.decompress(comp, 0, dst, 0, src.length);

@@ -4,7 +4,7 @@ import java.util.Arrays;
 
 /**
  * JNI crossover measurement: finds the block size where native JNI beats pure Java.
- * Run: java --enable-native-access=ALL-UNNAMED -cp target/femtolz4-0.1.0.jar me.bechberger.femtolz4.CrossoverTest
+ * Run: java --enable-native-access=ALL-UNNAMED -cp target/femtolz4-<version>.jar me.bechberger.femtolz4.CrossoverTest
  */
 public class CrossoverTest {
     static final int ITERS = 5000;

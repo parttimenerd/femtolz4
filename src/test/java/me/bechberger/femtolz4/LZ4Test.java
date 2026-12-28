@@ -236,7 +236,8 @@ class LZ4Test {
         assertEquals((byte) 0x70, compressed[5]); // BD = 4MB (DEFAULT_BLOCK_SIZE)
         // HC = (xxhash32(FLG‖BD) >> 8) & 0xFF
         byte[] hcInput = {0x60, 0x70};
-        int expectedHC = (XXHash32.hash(hcInput, 0, 2) >> 8) & 0xFF;
+        int expectedHC = (net.jpountz.xxhash.XXHashFactory.safeInstance().hash32()
+                .hash(hcInput, 0, 2, 0) >> 8) & 0xFF;
         assertEquals((byte) expectedHC, compressed[6]);
     }
 

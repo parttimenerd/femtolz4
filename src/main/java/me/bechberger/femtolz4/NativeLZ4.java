@@ -20,7 +20,7 @@ final class NativeLZ4 {
     static {
         boolean ok = false;
         try {
-            String res = nativeResourcePath();
+            String res = Boolean.getBoolean("native.skip") ? null : nativeResourcePath();
             if (res != null) {
                 try (InputStream in = NativeLZ4.class.getResourceAsStream(res)) {
                     if (in != null) {
@@ -56,6 +56,14 @@ final class NativeLZ4 {
     /** Returns decompressed size, or negative on error. */
     static native int decompress(byte[] src, int srcOff, int srcLen,
                                  byte[] dst, int dstOff, int dstLen);
+
+    /**
+     * Fast-decompressor semantics: stops as soon as {@code dstLen} bytes are restored, ignores
+     * trailing source bytes. Returns the number of compressed bytes consumed, or negative on error
+     * (malformed input, or the source ends before {@code dstLen} bytes were produced).
+     */
+    static native int decompressFast(byte[] src, int srcOff, int srcLen,
+                                     byte[] dst, int dstOff, int dstLen);
 
     private NativeLZ4() {}
 }

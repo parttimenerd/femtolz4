@@ -331,10 +331,11 @@ class IssueRegressionTest {
         baos.write(new byte[]{0x10, 0x00, 0x00, (byte) 0x80});
         baos.write(part);
 
-        // Block 2: compressed sequence "repeat previous 16 bytes".
+        // Block 2: compressed sequence "repeat previous 16 bytes" plus the
+        // required final zero-literal token (source must not end after a match).
         // token=0x0C => litLen=0, matchLen=4+12=16, offset=16
-        baos.write(new byte[]{0x03, 0x00, 0x00, 0x00}); // compressed payload length = 3
-        baos.write(new byte[]{0x0C, 0x10, 0x00});
+        baos.write(new byte[]{0x04, 0x00, 0x00, 0x00}); // compressed payload length = 4
+        baos.write(new byte[]{0x0C, 0x10, 0x00, 0x00});
 
         baos.write(new byte[]{0x00, 0x00, 0x00, 0x00}); // end mark
         assertArrayEquals(expected, frameDecompress(baos.toByteArray()));

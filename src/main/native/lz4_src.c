@@ -374,10 +374,11 @@ static int lz4__compress_block_chain(lz4_stream_t *s,
     int lit_start = 0;
     int pos       = 0;
     int safe_end  = src_len - PADDING_LITERALS;
+    int loop_end  = src_len - MFLIMIT + 1;
     int miss_bytes = 0;
     int skip_ctr   = 2 << 6;
 
-    while (pos < src_len) {
+    while (pos < loop_end) {
         /* Adaptive skip: in incompressible runs, jump forward without inserting
            skipped positions — mirrors the Java compressJavaImpl skip logic. */
         if (__builtin_expect(miss_bytes >= 128, 0)) {
@@ -385,7 +386,7 @@ static int lz4__compress_block_chain(lz4_stream_t *s,
             if (skip_ctr < (17 << 6)) skip_ctr++;
             pos += step;
             miss_bytes += step;
-            if (pos >= src_len) { pos = src_len; break; }
+            if (pos >= loop_end) break;
         }
 
         int match_dist = 0;
@@ -394,7 +395,7 @@ static int lz4__compress_block_chain(lz4_stream_t *s,
         int lazy_probed = 0;
         /* Lazy matching: probe pos+1 only when match is short enough to benefit.
            Long matches (≥8 bytes) are rarely improved by one position of lookahead. */
-        if (match_len >= MIN_MATCH && match_len < 8 && pos + 1 < src_len) {
+        if (match_len >= MIN_MATCH && match_len < 8 && pos + 1 < loop_end) {
             int lazy_dist  = 0;
             int lazy_chain = max_chain < 2 ? max_chain : 2;
             int lazy_len   = lz4__insert_and_match(s, src, pos + 1, src_len, lazy_chain, &lazy_dist);
@@ -429,9 +430,9 @@ static int lz4__compress_block_chain(lz4_stream_t *s,
         }
     }
 
-    /* Final literal run — no match follows, so the match nibble is 0. */
-    if (lit_start != pos)
-        lz4__emit_literals(dst, &op, src, lit_start, pos - lit_start, 0);
+    /* Final literal run through the real end, including positions skipped by MFLIMIT. */
+    if (lit_start != src_len)
+        lz4__emit_literals(dst, &op, src, lit_start, src_len - lit_start, 0);
 
     return op;
 }

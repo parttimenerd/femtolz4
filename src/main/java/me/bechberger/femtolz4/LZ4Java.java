@@ -4,13 +4,16 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
 import java.util.Arrays;
+import java.lang.ref.SoftReference;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
  * Pure-Java LZ4 block compressor and decompressor.
  *
  * <p>Implements both {@link LZ4.Compressor} and {@link LZ4.Decompressor}.
- * Each instance owns its own hash/DP tables; constructing one allocates them,
- * and reusing the same instance across calls avoids repeated allocation.
+ * Each instance owns its own hash/DP tables, allocated on the first nonempty
+ * compression that needs them; reusing the instance avoids repeated allocation.
  *
  * <p>Obtain instances via {@link LZ4#compressor(int)} or {@link LZ4#decompressor()}
  * rather than constructing directly.
@@ -30,6 +33,57 @@ public class LZ4Java implements LZ4.Compressor, LZ4.Decompressor {
     private static final int MFLIMIT         = 12;
     private static final int NIL             = Integer.MIN_VALUE;
 
+    /**
+     * Idle workers (an {@code LZ4Java} that owns hash tables) of one table family, shared by every thread.
+     * A compression call borrows a worker for its duration and puts it back in {@code finally}; a
+     * worker is in a slot exactly while nobody uses it. At most {@link #POOL_SLOTS} idle workers per family
+     * are kept and they are only softly reachable, so the memory they hold is bounded and given back under
+     * pressure. No thread-local state and no lock: threads (platform or virtual) do not pin a carrier thread,
+     * a thread that ends leaves nothing behind, and a nested call on the same thread just borrows a second worker.
+     */
+    private static final class WorkerPool {
+        private static final int PROBES = 4;
+        private final AtomicReferenceArray<SoftReference<LZ4Java>> slots = new AtomicReferenceArray<>(POOL_SLOTS);
+
+        LZ4Java borrow(int chain) {
+            int start = slotFor(Thread.currentThread().getId());
+            for (int p = 0; p < PROBES; p++) {
+                int i = (start + p) & (POOL_SLOTS - 1);
+                SoftReference<LZ4Java> ref = slots.get(i);
+                if (ref != null && slots.compareAndSet(i, ref, null)) {
+                    LZ4Java worker = ref.get();
+                    if (worker != null) return worker;
+                }
+            }
+            return new LZ4Java(chain);
+        }
+
+        void release(LZ4Java worker) {
+            SoftReference<LZ4Java> ref = worker.poolRef;
+            if (ref == null) worker.poolRef = ref = new SoftReference<>(worker);
+            int start = slotFor(Thread.currentThread().getId());
+            for (int p = 0; p < PROBES; p++) {
+                int i = (start + p) & (POOL_SLOTS - 1);
+                SoftReference<LZ4Java> current = slots.get(i);
+                if ((current == null || current.get() == null) && slots.compareAndSet(i, current, ref)) return;
+            }
+        }
+
+        private static int slotFor(long threadId) {
+            return (int) ((threadId * 0x9E3779B97F4A7C15L) >>> 40) & (POOL_SLOTS - 1);
+        }
+    }
+
+    private static final int POOL_SLOTS = Integer.highestOneBit(
+            Math.max(8, Math.min(64, 2 * Runtime.getRuntime().availableProcessors())) * 2 - 1);
+    /** One pool per table family: 0 = 2-way fast, 1 = fast, 2 = hash chains. */
+    private static final WorkerPool[] POOLS = {new WorkerPool(), new WorkerPool(), new WorkerPool()};
+
+    private static int family(int chain) { return chain <= 0 ? 0 : chain == 1 ? 1 : 2; }
+
+    /** Set on a worker once it has been pooled: its soft reference, reused so that pooling does not allocate. */
+    private SoftReference<LZ4Java> poolRef;
+
     /* 12-bit fast tables: long[4096] storing (v4<<32|pos) (32 KB).
        Sentinel = srcOff-WINDOW_SIZE-1 in low 32 bits, guarantees (pos-sentinel)>WINDOW_SIZE.
        v4 fingerprint avoids src[] read on most hash-collision misses. */
@@ -41,11 +95,12 @@ public class LZ4Java implements LZ4.Compressor, LZ4.Decompressor {
      */
     private final int maxChain;
 
-    /* Per-instance hash tables — allocated once at construction. */
-    private final long[] fastHead;
-    private final long[] fast2Head;
-    private final int[]  chainHead;
-    private final long[] chainTail;
+    /* Hash tables of a pooled worker, allocated on first use. A handle that callers see never uses its own
+       tables (it borrows a worker per call), so it holds no per-call state and is safe to share. */
+    private long[] fastHead;
+    private long[] fast2Head;
+    private int[]  chainHead;
+    private long[] chainTail;
 
     /**
      * Create a pure-Java compressor/decompressor at the given chain depth.
@@ -53,11 +108,7 @@ public class LZ4Java implements LZ4.Compressor, LZ4.Decompressor {
      * @param maxChain 0 = 2-way fast, 1 = fast, 2–256 = chain depth
      */
     public LZ4Java(int maxChain) {
-        this.maxChain  = maxChain;
-        fastHead   = (maxChain == 1)  ? new long[HASH_SIZE_FAST]     : null;
-        fast2Head  = (maxChain == 0)  ? new long[HASH_SIZE_FAST * 2] : null;
-        chainHead  = (maxChain >= 2)  ? new int[HASH_SIZE]           : null;
-        chainTail  = (maxChain >= 2)  ? new long[WINDOW_SIZE]        : null;
+        this.maxChain = maxChain;
     }
 
     /**
@@ -83,6 +134,11 @@ public class LZ4Java implements LZ4.Compressor, LZ4.Decompressor {
     @Override
     public int compress(byte[] src, int srcOff, int srcLen,
                         byte[] dst, int dstOff, int maxDestLen) {
+        return LZ4.compressWithLimit(src, srcOff, srcLen, dst, dstOff, maxDestLen, this::compressDirect);
+    }
+
+    private int compressDirect(byte[] src, int srcOff, int srcLen,
+                               byte[] dst, int dstOff, int maxDestLen) {
         return compressJavaImpl(src, srcOff, srcLen, dst, dstOff, maxChain, LZ4.SAMPLE_COUNT_UNKNOWN);
     }
 
@@ -90,8 +146,8 @@ public class LZ4Java implements LZ4.Compressor, LZ4.Decompressor {
 
     @Override
     public int decompress(byte[] src, int srcOff, byte[] dst, int dstOff, int originalLen) {
-        decompressJavaImpl(src, srcOff, src.length - srcOff, dst, dstOff, originalLen, dstOff);
-        return originalLen;
+        return decompressJavaImpl(src, srcOff, src.length - srcOff,
+                dst, dstOff, originalLen, dstOff, true);
     }
 
     // ── Static convenience shims (delegate to a one-shot instance) ────────────
@@ -128,7 +184,12 @@ public class LZ4Java implements LZ4.Compressor, LZ4.Decompressor {
     /** Pure-Java compress with offsets — no allocation. */
     public static int compressJava(byte[] src, int srcOff, int srcLen,
                                    byte[] dst, int dstOff, int chain) {
-        return new LZ4Java(chain).compressJavaImpl(src, srcOff, srcLen, dst, dstOff, chain, LZ4.SAMPLE_COUNT_UNKNOWN);
+        Objects.requireNonNull(src, "src");
+        Objects.requireNonNull(dst, "dst");
+        Objects.checkFromIndexSize(srcOff, srcLen, src.length);
+        Objects.checkFromIndexSize(dstOff, 0, dst.length);
+        return new LZ4Java(chain).compressJavaImpl(
+                src, srcOff, srcLen, dst, dstOff, chain, LZ4.SAMPLE_COUNT_UNKNOWN);
     }
 
     /** Pure-Java decompress, bypassing native. */
@@ -145,6 +206,9 @@ public class LZ4Java implements LZ4.Compressor, LZ4.Decompressor {
     public static int decompressJavaWithMatchLowerBound(byte[] src, int srcOff, int srcLen,
                                                         byte[] dst, int dstOff, int dstLen,
                                                         int matchLowerBound) {
+        Objects.requireNonNull(src, "src");
+        Objects.requireNonNull(dst, "dst");
+        Objects.checkFromIndexSize(dstOff, dstLen, dst.length);
         return decompressJavaImpl(src, srcOff, srcLen, dst, dstOff, dstLen, matchLowerBound);
     }
 
@@ -156,12 +220,39 @@ public class LZ4Java implements LZ4.Compressor, LZ4.Decompressor {
     int compressJavaImpl(byte[] src, int srcOff, int srcLen,
                          byte[] dst, int dstOff, int chain,
                          int repeatedSamplesHint) {
+        if (srcLen == 0) {
+            dst[dstOff] = 0; // standard empty block: a single zero token
+            return 1;
+        }
         /* No legal match can improve blocks this short. Avoid both JNI and
            clearing a 32-512 KiB hash table just to emit one literal run. */
-        if (srcLen > 0 && srcLen <= 6) {
+        if (srcLen > 0 && srcLen <= MFLIMIT) {
             dst[dstOff] = (byte) (srcLen << 4);
             copyLiterals(src, srcOff, dst, dstOff + 1, srcLen);
             return srcLen + 1;
+        }
+        LZ4Java worker = borrowWorker(chain);
+        try {
+            return worker.compressWithOwnTables(src, srcOff, srcLen, dst, dstOff, chain, repeatedSamplesHint);
+        } finally {
+            releaseWorker(chain, worker);
+        }
+    }
+
+    /** Takes an idle worker of the table family of {@code chain} (or makes one); it is yours until released. */
+    static LZ4Java borrowWorker(int chain) { return POOLS[family(chain)].borrow(chain); }
+
+    static void releaseWorker(int chain, LZ4Java worker) { POOLS[family(chain)].release(worker); }
+
+    /** The compressor proper: uses (and lazily allocates) this instance's tables, so one thread at a time. */
+    private int compressWithOwnTables(byte[] src, int srcOff, int srcLen,
+                                      byte[] dst, int dstOff, int chain,
+                                      int repeatedSamplesHint) {
+        if (chain <= 0 && fast2Head == null) fast2Head = new long[HASH_SIZE_FAST * 2];
+        if (chain == 1 && fastHead == null) fastHead = new long[HASH_SIZE_FAST];
+        if (chain >= 2 && chainHead == null) {
+            chainHead = new int[HASH_SIZE];
+            chainTail = new long[WINDOW_SIZE];
         }
         if (chain <= 0) {
             return compressFast2Way(src, srcOff, srcLen, dst, dstOff);
@@ -177,7 +268,6 @@ public class LZ4Java implements LZ4.Compressor, LZ4.Decompressor {
         if (chain == 2) {
             return compressChain2(src, srcOff, srcLen, dst, dstOff, recoverMixedBoundary);
         }
-        if (srcLen == 0) return 0;
 
         int[]  head    = chainHead;
         long[] tail    = chainTail;
@@ -207,7 +297,7 @@ public class LZ4Java implements LZ4.Compressor, LZ4.Decompressor {
             int pos4 = (int) INT_LE.get(src, pos);
             int h    = (pos4 * 0x9E3779B9) >>> (32 - HASH_BITS);
             int limit     = pos - WINDOW_SIZE;
-            int chainLeft = maxChain;
+            int chainLeft = chain;
             int bestLen   = 0;
             int bestDist  = 0;
 
@@ -248,7 +338,7 @@ public class LZ4Java implements LZ4.Compressor, LZ4.Decompressor {
                 int lp4  = (int) INT_LE.get(src, lp);
                 int lh   = (lp4 * 0x9E3779B9) >>> (32 - HASH_BITS);
                 int llimit    = lp - WINDOW_SIZE;
-                int lchainLeft = Math.min(maxChain, 2);
+                int lchainLeft = Math.min(chain, 2);
                 int lazyLen   = 0;
                 int lazyDist  = 0;
 
@@ -717,6 +807,20 @@ public class LZ4Java implements LZ4.Compressor, LZ4.Decompressor {
     static int decompressJavaImpl(byte[] src, int srcOff, int srcLen,
                                   byte[] dst, int dstOff, int dstLen,
                                   int matchLowerBound) {
+        return decompressJavaImpl(src, srcOff, srcLen, dst, dstOff, dstLen, matchLowerBound, false);
+    }
+
+    /**
+     * @param stopAtOriginalLen fast-decompressor semantics: stop as soon as {@code dstLen} bytes are
+     *        restored (trailing source is ignored), fail if the source ends first, and return the
+     *        number of compressed bytes consumed instead of the number of bytes produced
+     */
+    static int decompressJavaImpl(byte[] src, int srcOff, int srcLen,
+                                  byte[] dst, int dstOff, int dstLen,
+                                  int matchLowerBound, boolean stopAtOriginalLen) {
+        Objects.checkFromIndexSize(srcOff, srcLen, src.length);
+        Objects.checkFromIndexSize(dstOff, dstLen, dst.length);
+        if (srcLen == 0) throw new LZ4Exception("empty compressed input");
         int ip     = srcOff;
         int srcEnd = srcOff + srcLen;
         int op     = dstOff;
@@ -771,6 +875,7 @@ public class LZ4Java implements LZ4.Compressor, LZ4.Decompressor {
                 op += iLitLen;
             }
 
+            if (stopAtOriginalLen && op == dstEnd) break;
             if (ip >= srcEnd) break; // last sequence has no match
 
             if (ip + 2 > srcEnd) throw new LZ4Exception("truncated match offset");
@@ -801,6 +906,12 @@ public class LZ4Java implements LZ4.Compressor, LZ4.Decompressor {
                 copyMatch(dst, matchSrc, op, iMatchLen);
             }
             op += iMatchLen;
+            if (stopAtOriginalLen && op == dstEnd) break;
+            if (ip >= srcEnd) throw new LZ4Exception("missing final literal sequence");
+        }
+        if (stopAtOriginalLen) {
+            if (op != dstEnd) throw new LZ4Exception("premature end of compressed input");
+            return ip - srcOff;
         }
         return op - dstOff;
     }

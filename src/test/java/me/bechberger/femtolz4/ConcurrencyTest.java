@@ -3,7 +3,6 @@ package me.bechberger.femtolz4;
 import net.jqwik.api.*;
 import net.jqwik.api.constraints.*;
 import org.junit.jupiter.api.RepeatedTest;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
@@ -72,9 +71,13 @@ class ConcurrencyTest {
 
         start.countDown();
         pool.shutdown();
-        pool.awaitTermination(durationMs + 5000, TimeUnit.MILLISECONDS);
+        if (!pool.awaitTermination(durationMs + 5000, TimeUnit.MILLISECONDS)) {
+            pool.shutdownNow();
+            fail("parallel workers did not terminate within " + (durationMs + 5000) + " ms");
+        }
 
-        for (Future<?> f : futures) f.get(); // propagate ExecutionException
+        // A worker that ignores interruption must not turn this regression suite into an indefinite hang.
+        for (Future<?> f : futures) f.get(1, TimeUnit.SECONDS); // propagate ExecutionException/TimeoutException
         if (firstFailure.get() != null) {
             Throwable t = firstFailure.get();
             if (t instanceof AssertionError ae) throw ae;
@@ -138,7 +141,9 @@ class ConcurrencyTest {
 
         ExecutorService pool = Executors.newFixedThreadPool(sizes.length);
         try {
-            for (Future<?> f : pool.invokeAll(tasks)) f.get();
+            for (Future<?> f : pool.invokeAll(tasks, DURATION_MS + 5000, TimeUnit.MILLISECONDS)) {
+                f.get(1, TimeUnit.SECONDS);
+            }
         } finally {
             pool.shutdownNow();
         }
