@@ -44,6 +44,12 @@ jobs:
       - name: Verify output exists
         run: test -f ${{ matrix.output }}
 
+      - name: Upload native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: femtolz4-native-${{ matrix.target }}
+          path: ${{ matrix.output }}
+
   test-fast:
     name: Fast tests (Java ${{ matrix.java }})
     runs-on: ubuntu-latest
@@ -94,8 +100,30 @@ jobs:
           distribution: temurin
           cache: maven
 
+      - name: Download Linux native library
+        uses: actions/download-artifact@v4
+        with:
+          name: femtolz4-native-linux-amd64
+          path: src/main/resources/native/linux-amd64
+
+      - name: Download Darwin native library
+        uses: actions/download-artifact@v4
+        with:
+          name: femtolz4-native-darwin-aarch64
+          path: src/main/resources/native/darwin-aarch64
+
       - name: Build JAR
         run: mvn --no-transfer-progress package -DskipTests -Dnative.skip=true
+
+      - name: Verify packaged native libraries
+        run: |
+          JAR=$(ls target/femtolz4-*.jar | grep -Ev -- '-(sources|javadoc)\.jar$' | head -1)
+          test -n "$JAR"
+          jar tf "$JAR" | grep -Fx native/linux-amd64/libfemtolz4.so
+          jar tf "$JAR" | grep -Fx native/darwin-aarch64/libfemtolz4.dylib
+
+      - name: Packaged JAR test
+        run: mvn --no-transfer-progress surefire:test -Dtest=PackagedJarTest -Dfemtolz4.requirePackagedJar=true -Dnative.skip=true
 
       - name: Show JAR size
         run: ls -lh target/femtolz4-*.jar

@@ -20,10 +20,12 @@ fi
 # ── Build JAR locally ─────────────────────────────────────────────────────────
 echo "=== Building JAR locally ==="
 (cd "$SCRIPT_DIR" && mvn package -q -DskipTests)
-JAR="$SCRIPT_DIR/target/femtolz4-0.1.0.jar"
+# lz4-java version follows the pom (test dependency)
+LZ4J_VERSION="$(grep -A1 "<artifactId>lz4-java" "$SCRIPT_DIR/pom.xml" | sed -n 's:.*<version>\(.*\)</version>.*:\1:p' | head -1)"
+JAR="$(ls "$SCRIPT_DIR"/target/femtolz4-*.jar | grep -Ev -- '-(sources|javadoc)\.jar$' | head -1)"
 TEST_CLASSES="$SCRIPT_DIR/target/test-classes"
 
-YAWKAT_JAR="$HOME/.m2/repository/at/yawk/lz4/lz4-java/1.11.0/lz4-java-1.11.0.jar"
+YAWKAT_JAR="$HOME/.m2/repository/at/yawk/lz4/lz4-java/$LZ4J_VERSION/lz4-java-$LZ4J_VERSION.jar"
 if [[ ! -f "$YAWKAT_JAR" ]]; then
     (cd "$SCRIPT_DIR" && mvn dependency:resolve -q)
 fi

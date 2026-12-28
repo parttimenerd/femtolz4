@@ -103,11 +103,28 @@ def find_java_include(target: str) -> Path:
             if (inc / platform_subdir / "jni_md.h").exists():
                 return inc
 
+    # JAVA_HOME is optional on macOS: discover the installed JDK through the
+    # system tool before considering network-only cross-target fallbacks.
+    if host_os() == "macos" and target == "darwin-aarch64":
+        java_home_tool = shutil.which("/usr/libexec/java_home")
+        if java_home_tool:
+            discovered = subprocess.run([java_home_tool], capture_output=True, text=True)
+            if discovered.returncode == 0:
+                inc = Path(discovered.stdout.strip()) / "include"
+                if (inc / "jni.h").exists() and (inc / "darwin" / "jni_md.h").exists():
+                    return inc
+
     cache_dir = Path(tempfile.gettempdir()) / f"femtolz4-jni-{target}"
     jni_h = cache_dir / "jni.h"
     if jni_h.exists():
         print(f"  (using cached JNI headers from {cache_dir})")
         return cache_dir
+
+    if target not in TEMURIN_HEADERS:
+        print(f"  ERROR: no local JDK headers found for {target}. "
+              "Set JAVA_HOME to a matching JDK (on macOS, install a JDK discoverable "
+              "by /usr/libexec/java_home).")
+        sys.exit(1)
 
     url, prefix = TEMURIN_HEADERS[target]
     print(f"  Downloading JNI headers for {target} …")
