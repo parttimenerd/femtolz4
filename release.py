@@ -114,9 +114,14 @@ def update_readme(old: str, new: str) -> None:
     p = ROOT / "README.md"
     if not p.exists():
         return
-    p.write_text(p.read_text()
-                 .replace(f"femtolz4-{old}.jar", f"femtolz4-{new}.jar")
-                 .replace(f"version>{old}<", f"version>{new}<"))
+    import re
+    text = p.read_text()
+    # the dependency snippet is updated whatever version it currently shows (a stale or hand-edited README
+    # must not stay behind), the jar names follow the old version
+    text = re.sub(r"(<artifactId>femtolz4</artifactId>\s*<version>)[^<]+(</version>)",
+                  lambda m: m.group(1) + new + m.group(2), text)
+    text = text.replace(f"femtolz4-{old}.jar", f"femtolz4-{new}.jar")
+    p.write_text(text)
 
 
 # ── Shell helpers ───────────────────────────────────────────────────────────────
