@@ -49,9 +49,10 @@ class FrameInteropTest {
                     for (boolean blockChecksum : new boolean[]{false, true}) {
                         for (boolean contentChecksum : new boolean[]{false, true}) {
                             for (boolean contentSize : new boolean[]{false, true}) {
-                                List<String> command = new ArrayList<>(List.of(
-                                        "lz4", "-q", "-f", "-1", "--single-thread", "-B" + (blockIndex + 4),
-                                        linked ? "-BD" : "-BI"));
+                                List<String> command = new ArrayList<>(List.of("lz4", "-q", "-f", "-1"));
+                                command.addAll(singleThreadArgs());
+                                command.add("-B" + (blockIndex + 4));
+                                command.add(linked ? "-BD" : "-BI");
                                 if (blockChecksum) command.add("-BX");
                                 if (!contentChecksum) command.add("--no-frame-crc");
                                 if (contentSize) command.add("--content-size");
@@ -204,9 +205,11 @@ class FrameInteropTest {
                 expected.write(part, 0, part.length);
                 Files.write(input, part);
                 Path encoded = dir.resolve("part.lz4");
-                run(List.of("lz4", "-q", "-f", "-1", "--single-thread", "-B" + (blockIndex + 4),
-                        blockIndex % 2 == 0 ? "-BD" : "-BI", "-BX", "--content-size",
-                        input.toString(), encoded.toString()), 60);
+                List<String> encode = new ArrayList<>(List.of("lz4", "-q", "-f", "-1"));
+                encode.addAll(singleThreadArgs());
+                encode.addAll(List.of("-B" + (blockIndex + 4), blockIndex % 2 == 0 ? "-BD" : "-BI", "-BX",
+                        "--content-size", input.toString(), encoded.toString()));
+                run(encode, 60);
                 concatenated.write(Files.readAllBytes(encoded));
                 Files.delete(encoded);
             }
@@ -606,6 +609,32 @@ class FrameInteropTest {
         } catch (IOException e) {
             return false;
         }
+    }
+
+    private static List<String> singleThreadArgs;
+
+    /**
+     * {@code -T1} (one thread: blocks may reference earlier blocks) exists since lz4 1.10, where compression is
+     * multithreaded by default; older versions are single-threaded and reject the option.
+     */
+    private static synchronized List<String> singleThreadArgs() throws Exception {
+        if (singleThreadArgs == null) {
+            Path dir = Files.createTempDirectory("lz4-probe");
+            try {
+                Path in = dir.resolve("in.bin");
+                Files.write(in, new byte[]{1, 2, 3});
+                Process p = new ProcessBuilder("lz4", "-q", "-f", "-1", "-T1", in.toString(),
+                        dir.resolve("out.lz4").toString()).redirectErrorStream(true).start();
+                p.getInputStream().readAllBytes();
+                singleThreadArgs = p.waitFor() == 0 ? List.of("-T1") : List.of();
+            } finally {
+                try (var files = Files.list(dir)) {
+                    for (Path f : files.toList()) Files.deleteIfExists(f);
+                }
+                Files.deleteIfExists(dir);
+            }
+        }
+        return singleThreadArgs;
     }
 
     private static void run(List<String> command, int timeoutSeconds) throws Exception {
